@@ -7,10 +7,8 @@
 - FileStore 的磁盘持久化与重启恢复
 - undo/redo 版本号单调递增
 
-注意：create_canvas 返回的 state 就是 self._canvases[cid] 里存的同一个对象引用。
-save_canvas 入栈的是 self._canvases[cid]，所以如果直接改 create 返回的 state，
-入栈的"旧状态"已经被改过了——undo 会失效。正确做法是每次 save 前 get_canvas
-拿深拷贝，在副本上修改。下面用 _step helper 统一处理。
+create_canvas / get_canvas / save_canvas 返回或更新独立快照，store 持有独立的
+已提交状态；下面用 _step helper 模拟各次请求的读取、修改与提交。
 """
 from __future__ import annotations
 

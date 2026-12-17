@@ -90,9 +90,8 @@ class InMemoryStore(BaseStore):
         # 轮次标记：{canvas_id: {round_id: history_length}}
         # 用于"撤回整轮 AI 操作"：记录对话开始时的 undo 栈深度
         self._round_markers: dict[str, dict[str, int]] = {}
-        # 全局锁：FastAPI 线程池并发下，读-改-写操作（get→修改→save）需要互斥，
-        # 否则后完成的线程覆盖先完成的，静默丢更新。粒度到整个 store 而非 per-canvas，
-        # 因为 list_canvases 需要遍历全部字典，且锁本身开销可忽略。
+        # 锁保护提交与落盘；get→长耗时工具→save 不能一直持锁，
+        # 因此 save 还必须基于读取时的快照做三方合并，不能整张覆盖。
         self._lock = threading.RLock()
 
     def create_canvas(self, name: str = "") -> CanvasState:
@@ -101,28 +100,72 @@ class InMemoryStore(BaseStore):
             self._canvases[state.canvas_id] = state
             self._history[state.canvas_id] = []
             self._redo[state.canvas_id] = []
-            return state
+            return self._checkout(state)
+
+    @staticmethod
+    def _checkout(state: CanvasState) -> CanvasState:
+        result = copy.deepcopy(state)
+        result._store_base = _snapshot(state)
+        return result
 
     def get_canvas(self, canvas_id: str) -> CanvasState:
         with self._lock:
             if canvas_id not in self._canvases:
                 raise ValueError(f"画布不存在: {canvas_id}")
             # 返回深拷贝：调用方修改不影响内存中的"旧状态"，保证 undo 历史正确
-            return copy.deepcopy(self._canvases[canvas_id])
+            return self._checkout(self._canvases[canvas_id])
 
     def save_canvas(self, state: CanvasState) -> None:
+        """Commit only changes since checkout, rebased onto the latest canvas.
+
+        A missing node means deletion only when it existed in the caller's base.
+        Unchanged fields from an old snapshot never overwrite newer edits. An
+        update to a concurrently deleted node does not bring that node back.
+        The caller receives the committed snapshot too, for API/SSE responses.
+        """
         with self._lock:
             cid = state.canvas_id
-            state.updated_at = time.time()
-            # 入栈：把"当前内存中的旧状态"序列化为紧凑快照，作为可撤销点
-            if cid in self._canvases:
+            current = self._canvases.get(cid)
+            base_json = state._store_base
+            if current is None and base_json is not None:
+                raise ValueError(f"画布不存在: {cid}")
+            if current is not None and base_json is None:
+                raise ValueError("保存画布需要 get_canvas 快照；整体恢复请使用 restore_canvas")
+            if current is None:
+                merged = copy.deepcopy(state)
+                merged._store_base = None
+            else:
+                base = json.loads(base_json)
+                merged = copy.deepcopy(current)
+                for nid in base["nodes"].keys() - state.nodes.keys():
+                    merged.nodes.pop(nid, None)
+                # Keep reserved numbers and never reuse an already issued index.
+                merged.next_index = max(merged.next_index, state.next_index)
+                for nid, node in state.nodes.items():
+                    before = base["nodes"].get(nid)
+                    if before is None:
+                        if nid not in merged.nodes:
+                            merged.add_node(copy.deepcopy(node))
+                    elif nid in merged.nodes:
+                        target = merged.nodes[nid]
+                        for key, value in node.to_dict().items():
+                            # Identity/number assigned at commit remains stable.
+                            if key not in ("id", "index") and value != before.get(key):
+                                setattr(target, key, copy.deepcopy(value))
+                if state.name != base["name"]:
+                    merged.name = state.name
                 hist = self._history.setdefault(cid, [])
-                hist.append(_snapshot(self._canvases[cid]))
+                hist.append(_snapshot(current))
                 if len(hist) > _MAX_HISTORY:
                     hist.pop(0)
-            # 新操作清空 redo 栈（undo 后再操作，redo 历史失效）
+            # Every commit has its own revision, even direct dict/field edits.
+            merged.version = max(current.version if current else -1, state.version) + 1
+            merged.updated_at = time.time()
             self._redo[cid] = []
-            self._canvases[cid] = state
+            # Never retain an object still owned by a tool/request thread.
+            self._canvases[cid] = merged
+            committed = self._checkout(merged)
+            state.__dict__.update(committed.__dict__)
 
     def undo(self, canvas_id: str) -> CanvasState | None:
         with self._lock:
@@ -140,7 +183,7 @@ class InMemoryStore(BaseStore):
                 redo_stack.pop(0)
             # 恢复到内存（不重新入栈，否则无法重做/反复撤销）
             self._canvases[canvas_id] = prev
-            return prev
+            return self._checkout(prev)
 
     def redo(self, canvas_id: str) -> CanvasState | None:
         with self._lock:
@@ -155,7 +198,7 @@ class InMemoryStore(BaseStore):
             if len(hist) > _MAX_HISTORY:
                 hist.pop(0)
             self._canvases[canvas_id] = nxt
-            return nxt
+            return self._checkout(nxt)
 
     def begin_round(self, canvas_id: str) -> str:
         """标记一轮对话的开始，记录当前 undo 栈深度。返回 round_id。"""
@@ -197,7 +240,7 @@ class InMemoryStore(BaseStore):
             current.version = base_version + 1
             if undone == 0:
                 return None
-            return current
+            return self._checkout(current)
 
     def restore_canvas(self, canvas_id: str, data: dict) -> CanvasState:
         """把画布整体恢复为指定快照（整轮回退的兜底路径）。
@@ -209,9 +252,11 @@ class InMemoryStore(BaseStore):
             current = self.get_canvas(canvas_id)  # 深拷贝同时验证画布存在
             state = CanvasState.from_dict(data)
             state.canvas_id = canvas_id
-            state.version = current.version + 1
+            state.version = current.version
+            state.next_index = max(state.next_index, current.next_index)
+            state._store_base = _snapshot(current)
             self.save_canvas(state)
-            return copy.deepcopy(state)
+            return self._checkout(state)
 
     def list_canvases(self) -> list[dict]:
         with self._lock:
@@ -282,7 +327,7 @@ class FileStore(InMemoryStore):
                     json.dump(state.to_dict(), f, ensure_ascii=False)
             except OSError as e:
                 logger.warning("新建画布落盘失败（内存仍可用）: %s: %s", path.name, e)
-            return state
+            return self._checkout(state)
 
     def get_canvas(self, canvas_id: str) -> CanvasState:
         with self._lock:
@@ -296,7 +341,7 @@ class FileStore(InMemoryStore):
                     state.version += 1
                     self._write_canvas(state)
                 # 返回深拷贝：调用方修改不影响内存中的"旧状态"，保证 undo 历史正确
-                return copy.deepcopy(state)
+                return self._checkout(state)
             state = self._load_from_disk(canvas_id)
             if state is None:
                 raise ValueError(f"画布不存在: {canvas_id}")
@@ -307,7 +352,7 @@ class FileStore(InMemoryStore):
                 state.version += 1
                 self._write_canvas(state)
             self._canvases[canvas_id] = state
-            return copy.deepcopy(state)
+            return self._checkout(state)
 
     def _write_canvas(self, state: CanvasState) -> None:
         """写回画布快照；用于正常保存与无撤销点的数据迁移。
@@ -356,7 +401,9 @@ class FileStore(InMemoryStore):
                 materialize_state_images(prev)
                 normalize_state_image_sizes(prev, self._image_size_cache)
                 # 同步写回磁盘，保持内存/磁盘一致
+                self._canvases[canvas_id] = _restore(_snapshot(prev))
                 self._write_canvas(prev)
+                prev = self._checkout(prev)
             return prev
 
     def undo_to_round(self, canvas_id: str, round_id: str) -> CanvasState | None:
@@ -367,7 +414,9 @@ class FileStore(InMemoryStore):
                 # 否则刷新/重启会重新读到回退前的旧文件
                 materialize_state_images(prev)
                 normalize_state_image_sizes(prev, self._image_size_cache)
+                self._canvases[canvas_id] = _restore(_snapshot(prev))
                 self._write_canvas(prev)
+                prev = self._checkout(prev)
             return prev
 
     def redo(self, canvas_id: str) -> CanvasState | None:
@@ -376,7 +425,9 @@ class FileStore(InMemoryStore):
             if nxt is not None:
                 materialize_state_images(nxt)
                 normalize_state_image_sizes(nxt, self._image_size_cache)
+                self._canvases[canvas_id] = _restore(_snapshot(nxt))
                 self._write_canvas(nxt)
+                nxt = self._checkout(nxt)
             return nxt
 
     def list_canvases(self) -> list[dict]:

@@ -2067,15 +2067,14 @@ def get_canvas_snapshot(canvas_id: str, snapshot_id: str):
 
 @router.post("/canvas/{canvas_id}/snapshots/{snapshot_id}/restore", summary="从快照恢复画布")
 def restore_canvas_snapshot(canvas_id: str, snapshot_id: str):
-    from app.canvas.snapshot import load_snapshot, restore_from_snapshot
+    from app.canvas.snapshot import load_snapshot
 
     data = load_snapshot(canvas_id, snapshot_id)
     if not data:
         raise HTTPException(status_code=404, detail="快照不存在")
 
     # 恢复画布状态
-    restored = restore_from_snapshot(data)
-    deps.store.save_canvas(restored)
+    restored = deps.store.restore_canvas(canvas_id, data["canvas"])
     return {
         "success": True,
         "message": f"已恢复到快照：{data['name']}",

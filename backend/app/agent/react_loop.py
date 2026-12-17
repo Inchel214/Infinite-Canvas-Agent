@@ -606,11 +606,10 @@ class ReActAgent:
 
                         # 合并结果到主 state
                         if result.success and result.state:
-                            # 将新节点从工具结果合并到主 state
-                            for node_id, node in result.state.nodes.items():
-                                if node_id not in state.nodes:
-                                    state.nodes[node_id] = node
-                            self.store.save_canvas(state)
+                            # Store rebases each tool's own delta onto the latest
+                            # committed canvas, including concurrent manual edits.
+                            self.store.save_canvas(result.state)
+                            state = result.state
                         
                         emit({
                             "type": "tool_result",
@@ -652,6 +651,8 @@ class ReActAgent:
                         tool_call.name, canvas_id, tool_call.args,
                     )
                     _t0 = time.monotonic()
+                    # A user can upload/edit while the LLM is thinking.
+                    state = self.store.get_canvas(canvas_id)
                     result = self._execute_tool(
                         tool_call, state, round_id=feedback_round_id
                     )

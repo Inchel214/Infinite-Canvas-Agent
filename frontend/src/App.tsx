@@ -24,6 +24,7 @@ import {
   type ProviderPreset,
 } from "./api/agent";
 import type { CanvasState } from "./types/canvas";
+import { applyCanvasSnapshot, createCanvasSnapshotPoller } from "./canvasSnapshots";
 
 const LAST_CANVAS_KEY = "ica:lastCanvasId";
 
@@ -99,17 +100,29 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const wasLoading = loadingRef.current;
     loadingRef.current = loading;
+    const id = canvasIdRef.current;
+    if (!wasLoading || loading || !id) return;
+    // Reconcile concurrent writes immediately after a local operation finishes.
+    let cancelled = false;
+    void getCanvas(id).then((state) => {
+      if (!cancelled) applyCanvasSnapshot(state, canvasIdRef, canvasVersionRef, setCanvasState);
+    }).catch(() => { /* The regular poll retries transient failures. */ });
+    return () => { cancelled = true; };
   }, [loading]);
 
   useEffect(() => {
-    canvasVersionRef.current = canvasState?.version ?? -1;
+    if (canvasState?.canvas_id === canvasIdRef.current) {
+      canvasVersionRef.current = Math.max(canvasVersionRef.current, canvasState?.version ?? -1);
+    }
   }, [canvasState]);
 
   // 应用画布身份：同步 state / ref / localStorage / URL（多标签直达 + 刷新恢复）
   const applyCanvasId = useCallback((id: string, state?: CanvasState) => {
     // 切换画布前保存当前画布的草稿
     chatPanelRef.current?.saveDraft();
+    const previousId = canvasIdRef.current;
     canvasIdRef.current = id;
     setCanvasId(id);
     // 画布切换：对话引用跟着换画布会指错图，直接清空
@@ -122,17 +135,19 @@ function App() {
     } catch {
       // URL 操作失败不影响画布加载
     }
-    if (state) setCanvasState(state);
+    if (previousId !== id) {
+      canvasVersionRef.current = state?.version ?? -1;
+      setCanvasState((current) => canvasIdRef.current === id ? state ?? null : current);
+    } else if (state) {
+      applyCanvasSnapshot(state, canvasIdRef, canvasVersionRef, setCanvasState);
+    }
   }, []);
 
   // 状态守卫：旧画布上残留的异步回调（SSE 生成完成、粘贴完成等）带着旧画布状态 resolve
   // 时，若已切换画布则丢弃，防止旧数据覆盖新画布
-  const applyCanvasState = useCallback((next: CanvasState, restoreHistory = false) => {
-    if (canvasIdRef.current && next.canvas_id !== canvasIdRef.current) return;
-    setCanvasState((current) => {
-      if (!restoreHistory && current?.canvas_id === next.canvas_id && next.version < current.version) return current;
-      return next;
-    });
+  // 撤销/重做也由服务端递增 version，不允许历史恢复绕过版本守卫。
+  const applyCanvasState = useCallback((next: CanvasState) => {
+    return applyCanvasSnapshot(next, canvasIdRef, canvasVersionRef, setCanvasState);
   }, []);
 
   // 切换到指定画布（画布管理面板调用），返回是否成功；切换 = 打开会话，清除该画布未读红点
@@ -279,24 +294,20 @@ function App() {
     };
   }, []);
 
-  // 外部写入感知：MCP/Codex 等外部工具改动画布时 version 会变化，
-  // 轻轮询对比 version，变化才拉全量状态刷新前端（本地操作无多余开销）
+  // 外部写入感知：本地生成期间也持续同步 Agent/上传/其他端写入。
   useEffect(() => {
     if (!canvasId) return;
-    const timer = window.setInterval(async () => {
-      if (loadingRef.current) return; // 本地操作进行中，由其自身回调更新
-      try {
-        const state = await getCanvas(canvasId);
-        if (state.version !== canvasVersionRef.current) {
-          applyCanvasState(state);
-          // 另一端写入画布：通知对话面板拉取最新历史
-          setRemoteSyncToken((t) => t + 1);
-        }
-      } catch {
-        // 后端重启中等瞬时失败静默，下轮重试
+    const poller = createCanvasSnapshotPoller(canvasId, getCanvas, (state) => {
+      if (applyCanvasState(state)) {
+        // 只有当前画布接受了更新，才通知对话面板刷新历史。
+        setRemoteSyncToken((t) => t + 1);
       }
-    }, 3000);
-    return () => window.clearInterval(timer);
+    });
+    const timer = window.setInterval(() => { void poller.poll(); }, 3000);
+    return () => {
+      poller.cancel();
+      window.clearInterval(timer);
+    };
   }, [canvasId, applyCanvasState]);
 
   // 顶栏红点只提醒其他画布的未读成图；当前画布正在查看，不参与提醒。

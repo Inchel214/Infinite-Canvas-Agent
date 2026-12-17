@@ -1049,7 +1049,7 @@ export const ChatPanel = forwardRef<ChatPanelRef, ChatPanelProps>(function ChatP
       if (evt._seq <= lastSeqRef.current) return;
       lastSeqRef.current = evt._seq;
     }
-    if ((evt.type === "tool_result" || evt.type === "done") && evt.canvas) {
+    if ((evt.type === "tool_result" || evt.type === "done") && evt.canvas && evt.canvas.canvas_id === canvasId) {
       onCanvasUpdate(evt.canvas);
     }
     setEntries((prev) => reduceStreamEvent(prev, evt));
@@ -1299,7 +1299,7 @@ export const ChatPanel = forwardRef<ChatPanelRef, ChatPanelProps>(function ChatP
 
         // 回放期间画布也要同步增量刷新（工具结果里带画布快照）
         for (const evt of snap.events) {
-          if ((evt.type === "tool_result" || evt.type === "done") && evt.canvas) {
+          if ((evt.type === "tool_result" || evt.type === "done") && evt.canvas && evt.canvas.canvas_id === canvasId) {
             onCanvasUpdate(evt.canvas);
           }
         }

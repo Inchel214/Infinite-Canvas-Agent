@@ -77,6 +77,8 @@ class CanvasState:
     updated_at: float = 0
     # 下一个节点编号（add_node 自增分配；删除不回收，保证 #N 指代稳定）
     next_index: int = 1
+    # 读取/提交时的基线，仅用于 store 合并；不进入 API 或磁盘 JSON。
+    _store_base: str | None = field(default=None, repr=False, compare=False)
     # 编号分配锁（不序列化）
     _index_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -168,6 +170,7 @@ class CanvasState:
                     self.next_index += 1
                 node.index = self.next_index
                 self.next_index += 1
+            self.next_index = max(self.next_index, node.index + 1)
             self.nodes[node.id] = node
             self.version += 1
 
